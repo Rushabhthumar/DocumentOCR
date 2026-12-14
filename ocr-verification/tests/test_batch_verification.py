@@ -13,6 +13,8 @@ def test_batch_skips_no_attachments_and_completes_verified(tmp_path):
         smtp_enabled=False,
         mail_to="rutvik.d@gurukul.org",
         batch_test_transaction_id=None,
+        batch_only_unverified=True,
+        batch_use_rabbitmq=False,
     )
     txn_service = MagicMock()
     verify_service = MagicMock()
@@ -28,6 +30,11 @@ def test_batch_skips_no_attachments_and_completes_verified(tmp_path):
         {
             "_id": "t3",
             "attachments": [{"fileId": 1, "name": "b.pdf"}, {"fileId": 2, "name": "c.pdf"}],
+        },
+        {
+            "_id": "t4",
+            "isOCRVerified": True,
+            "attachments": [{"fileId": 9, "name": "skip.pdf"}],
         },
     ]
     verify_service.verify.side_effect = [
@@ -59,12 +66,15 @@ def test_batch_skips_no_attachments_and_completes_verified(tmp_path):
         )
     )
 
-    assert result.total_fetched == 3
-    assert result.skipped == 1
+    assert result.total_fetched == 4
+    # t4 already isOCRVerified=true + t1 no attachments
+    assert result.skipped == 2
     assert result.processed == 2
     assert result.completed == 1
     assert result.failed == 1
     assert verify_service.verify.call_count == 2
+    verified_ids = {call.kwargs["transaction_payload"]["_id"] for call in verify_service.verify.call_args_list}
+    assert verified_ids == {"t2", "t3"}
     # modifiedDate from Angular must not be forwarded to Finance GetAll
     list_kwargs = txn_service.list_transactions.call_args.kwargs
     assert list_kwargs["company_id"] == "comp1"

@@ -45,6 +45,11 @@ class BatchVerificationService:
     def _transaction_id(item: dict) -> str:
         return str(item.get("_id") or item.get("id") or "")
 
+    def _is_ocr_verified(self, item: dict) -> bool:
+        """True only when Finance flag is explicitly true."""
+        flag_field = self.settings.verified_flag_field or "isOCRVerified"
+        return item.get(flag_field) is True
+
     @staticmethod
     def _attachment_file_ids(item: dict) -> list[str]:
         attachments = item.get("attachments") or []
@@ -108,6 +113,28 @@ class BatchVerificationService:
             response.email_sent, response.email_error = self._send_summary(response)
             return [], response
 
+        if self.settings.batch_only_unverified:
+            before = len(transactions)
+            already_verified = sum(1 for item in transactions if self._is_ocr_verified(item))
+            transactions = [
+                item for item in transactions if not self._is_ocr_verified(item)
+            ]
+            response.skipped += already_verified
+            logger.info(
+                "UNVERIFIED FILTER: isOCRVerified!=true → %s of %s fetched "
+                "(skipped already-verified=%s)",
+                len(transactions),
+                before,
+                already_verified,
+            )
+            if not transactions:
+                response.message = (
+                    f"No unverified transactions (isOCRVerified=false) to process "
+                    f"(fetched={before}, already_verified={already_verified})"
+                )
+                response.email_sent, response.email_error = self._send_summary(response)
+                return [], response
+
         test_txn_id = (self.settings.batch_test_transaction_id or "").strip()
         if test_txn_id:
             before = len(transactions)
@@ -138,7 +165,8 @@ class BatchVerificationService:
             return response
 
         messages: list[dict[str, Any]] = []
-        skipped = 0
+        # Preserve skips from fetch filters (e.g. already isOCRVerified=true)
+        skipped = int(response.skipped or 0)
         for item in transactions:
             txn_id = self._transaction_id(item)
             file_ids = self._attachment_file_ids(item)
@@ -201,7 +229,8 @@ class BatchVerificationService:
         response.skipped = skipped
         response.message = (
             f"Batch queued on RabbitMQ. job_id={job_id}, fetched={response.total_fetched}, "
-            f"queued={published}, skipped={skipped}. "
+            f"queued={published}, skipped={skipped}"
+            f"{' (includes already isOCRVerified=true)' if self.settings.batch_only_unverified else ''}. "
             f"Poll GET /api/transaction-verification/batch/jobs/{job_id}"
         )
         # Email after enqueue would be incomplete — skip until job completes (optional later)

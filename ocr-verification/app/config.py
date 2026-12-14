@@ -64,6 +64,8 @@ class Settings(BaseSettings):
 
     # Temporary test filter: if set, batch processes only this transaction _id
     batch_test_transaction_id: Optional[str] = None
+    # When true, batch GetAll results are filtered to isOCRVerified != true only
+    batch_only_unverified: bool = True
 
     # --- RabbitMQ batch (off by default — sync path unchanged) ---
     batch_use_rabbitmq: bool = False
