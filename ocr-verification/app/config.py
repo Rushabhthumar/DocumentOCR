@@ -14,9 +14,6 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "OCR Transaction Verification"
-    app_host: str = "0.0.0.0"
-    app_port: int = 8000
-    debug: bool = True
 
     finance_api_base_url: str = "https://finance.api.gurukul.ninja"
     transaction_get_path: str = "/Transactions/GetTransaction/{transaction_id}"

@@ -10,6 +10,19 @@ Local FastAPI service that verifies finance transactions against supporting docu
 
 Angular integration can be added later. For now, call the APIs with a transaction ID.
 
+## Deployed service (Render)
+
+| Item | URL |
+|------|-----|
+| Base URL | https://documentocr-i364.onrender.com |
+| Swagger UI | https://documentocr-i364.onrender.com/docs |
+| Health check | https://documentocr-i364.onrender.com/health |
+| Single verify | `POST https://documentocr-i364.onrender.com/api/transaction-verification/{transactionId}/verify` |
+| Batch verify | `POST https://documentocr-i364.onrender.com/api/transaction-verification/batch` |
+| Upload & extract | `POST https://documentocr-i364.onrender.com/api/ocr/extract` |
+
+Local development uses `http://127.0.0.1:8010` instead (see [Start API](#6-start-api)).
+
 ## License choices (free / open source)
 
 | Library | License | Notes |
@@ -126,13 +139,12 @@ curl http://127.0.0.1:8010/health
 | GET | `/api/transaction-verification/{transactionId}/result` | Latest result |
 | GET | `/api/transaction-verification/{transactionId}/history` | History |
 | POST | `/api/ocr/extract` | Upload a file and extract |
-| POST | `/api/ocr/extract-sample/{sample_name}` | Extract from `./samples` |
 | GET | `/health` | Health check |
 
 ### 8) Batch verify (recommended)
 
 ```http
-POST http://127.0.0.1:8000/api/transaction-verification/batch
+POST https://documentocr-i364.onrender.com/api/transaction-verification/batch
 Content-Type: application/json
 Authorization: Bearer <same token as Finance Angular>
 AppId: <same client id as Finance Angular>
@@ -169,7 +181,7 @@ Create the App Password at: Google Account → Security → 2-Step Verification 
 
 ### 9) Single transaction verify
 
-1. `POST http://127.0.0.1:8000/api/transaction-verification/<TRANSACTION_ID>/verify`
+1. `POST https://documentocr-i364.onrender.com/api/transaction-verification/<TRANSACTION_ID>/verify`
 2. Body optional: `{ "force": false }`
 3. Service loads transaction + attachment `fileId`s from Finance API, downloads files, extracts, compares, and only then may PUT:
 
@@ -180,6 +192,7 @@ Create the App Password at: Google Account → Security → 2-Step Verification 
 ### 10) Run tests
 
 ```powershell
+pip install -r requirements-dev.txt
 pytest -q
 ```
 
@@ -195,11 +208,6 @@ pytest -q
 - Concurrent verify for same transaction is blocked
 - Temp files cleaned after processing
 
-## Sample documents in `/samples`
-
-1. `HYD_OtherType_2026-2027_10250.pdf` — scanned Cash Memo + GRN (OCR required)
-2. `HYD_Payment_UTRStatement.pdf` — digital NEFT/UTR statement (text extraction)
-
 ## Project structure
 
 ```text
@@ -212,11 +220,11 @@ ocr-verification/
 │   ├── validators/
 │   ├── models/
 │   └── utils/
-├── samples/
 ├── scripts/
 ├── tests/
 ├── temp/
 ├── requirements.txt
+├── requirements-dev.txt
 ├── .env.example
 └── README.md
 ```

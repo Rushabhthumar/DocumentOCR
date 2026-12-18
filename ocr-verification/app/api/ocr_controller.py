@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import tempfile
-from pathlib import Path
-
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
 from app.config import get_settings
@@ -38,15 +35,3 @@ async def extract_uploaded_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Extraction failed: {exc}") from exc
     finally:
         cleanup_path(local_path)
-
-
-@router.post("/extract-sample/{sample_name}")
-def extract_sample_document(sample_name: str):
-    """Extract from a file under ./samples for local demos."""
-    samples_dir = Path(__file__).resolve().parents[2] / "samples"
-    path = samples_dir / sample_name
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"Sample not found: {sample_name}")
-    service = ExtractionService(get_settings())
-    result = service.extract_file(path, file_id=f"sample:{sample_name}", filename=sample_name)
-    return result.model_dump(mode="json")
