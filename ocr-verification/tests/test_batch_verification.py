@@ -95,3 +95,101 @@ def test_normalize_list_shapes():
     assert len(TransactionService._normalize_transaction_list({"data": [{"_id": "1"}]})) == 1
     assert len(TransactionService._normalize_transaction_list({"items": [{"_id": "1"}]})) == 1
     assert TransactionService._normalize_transaction_list(None) == []
+
+
+def test_auth_token_store_persists_across_instances(tmp_path):
+    from app.services.auth_token_store import AuthTokenStore
+
+    db_file = tmp_path / "auth_state.db"
+    writer = AuthTokenStore(db_path=db_file)
+    writer.update(authorization="abc123", app_id="app-1", api_key="key-1")
+
+    reader = AuthTokenStore(db_path=db_file)
+    snap = reader.snapshot()
+    assert snap["authorization"] == "Bearer abc123"
+    assert snap["app_id"] == "app-1"
+    assert snap["api_key"] == "key-1"
+
+
+def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.services.rabbitmq.publisher import BatchJobPublisher
+
+    publish_calls = []
+
+    def fake_publish(self, messages, *, purge_existing=False):
+        publish_calls.append((list(messages), purge_existing))
+        return len(messages), 5
+
+    monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
+
+    settings = Settings(
+        history_db_path=str(tmp_path / "h.db"),
+        temp_dir=str(tmp_path / "temp"),
+        smtp_enabled=False,
+        batch_test_transaction_id=None,
+        batch_only_unverified=True,
+        batch_use_rabbitmq=True,
+    )
+    txn_service = MagicMock()
+    txn_service.list_transactions.return_value = [
+        {"_id": "t1", "attachments": []},
+    ]
+    service = BatchVerificationService(settings=settings, transaction_service=txn_service)
+    result = service.run(
+        BatchVerifyRequest(
+            companyId="6361fd27d71ad63f622706f0",
+            modifiedDate="2026-03-31T18:30:00.000Z",
+            periodId=79,
+            force=True,
+        )
+    )
+    assert result.mode == "rabbitmq"
+    assert result.queued == 0
+    assert result.skipped == 1
+    assert result.batch_job_id is not None
+    assert publish_calls == [([], True)]
+    assert "purged=5" in result.message
+
+
+def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.services.rabbitmq.publisher import BatchJobPublisher
+
+    publish_calls = []
+
+    def fake_publish(self, messages, *, purge_existing=False):
+        publish_calls.append((list(messages), purge_existing))
+        return len(messages), 12
+
+    monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
+
+    settings = Settings(
+        history_db_path=str(tmp_path / "h.db"),
+        temp_dir=str(tmp_path / "temp"),
+        smtp_enabled=False,
+        batch_test_transaction_id=None,
+        batch_only_unverified=True,
+        batch_use_rabbitmq=True,
+    )
+    txn_service = MagicMock()
+    txn_service.list_transactions.return_value = [
+        {"_id": "t1", "attachments": [{"fileId": 101, "name": "a.pdf"}]},
+        {"_id": "t2", "attachments": [{"fileId": 102, "name": "b.pdf"}]},
+    ]
+    service = BatchVerificationService(settings=settings, transaction_service=txn_service)
+    result = service.run(
+        BatchVerifyRequest(
+            companyId="6361fd27d71ad63f622706f0",
+            modifiedDate="2026-03-31T18:30:00.000Z",
+            periodId=79,
+            force=True,
+        )
+    )
+    assert result.mode == "rabbitmq"
+    assert result.queued == 2
+    assert len(publish_calls) == 1
+    msgs, purge_flag = publish_calls[0]
+    assert purge_flag is True
+    assert [m["transaction_id"] for m in msgs] == ["t1", "t2"]
+    assert "purged=12" in result.message

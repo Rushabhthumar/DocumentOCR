@@ -162,6 +162,15 @@ class BatchVerificationService:
     def _run_rabbitmq(self, request: BatchVerifyRequest) -> BatchVerifyResponse:
         transactions, response = self._fetch_transactions(request)
         if not transactions and response.message:
+            if not response.message.startswith("Failed to fetch transactions:"):
+                try:
+                    batch_job_tracker.supersede_active_jobs()
+                    purged = BatchJobPublisher(self.settings).purge_verify_queue()
+                    response.message = (
+                        f"{response.message} (RabbitMQ queue reset, purged={purged})"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not purge RabbitMQ queue on empty batch: %s", exc)
             return response
 
         messages: list[dict[str, Any]] = []
@@ -202,24 +211,50 @@ class BatchVerificationService:
                 }
             )
 
+        # Reset previous active batch jobs and purge RabbitMQ queue before refilling
+        superseded = batch_job_tracker.supersede_active_jobs()
+        if superseded:
+            logger.info("Marked %s previous active batch job(s) as SUPERSEDED", superseded)
+
         job_id = batch_job_tracker.create_job(
             company_id=request.companyId,
             period_id=request.periodId,
             total_queued=len(messages),
             skipped=skipped,
-            message="Queued for RabbitMQ workers",
+            message=(
+                "Queued for RabbitMQ workers"
+                if messages
+                else f"No transactions with attachments to queue (fetched={response.total_fetched}, skipped={skipped})"
+            ),
         )
+
         for message in messages:
             message["job_id"] = job_id
 
         try:
-            published = BatchJobPublisher(self.settings).publish_jobs(messages)
+            published, purged = BatchJobPublisher(self.settings).publish_jobs(
+                messages,
+                purge_existing=True,
+            )
         except Exception as exc:  # noqa: BLE001
-            logger.exception("RabbitMQ publish failed")
-            response.message = f"Failed to publish batch jobs to RabbitMQ: {exc}"
+            logger.exception("RabbitMQ reset/publish failed")
+            response.message = f"Failed to reset/publish batch jobs to RabbitMQ: {exc}"
             response.skipped = skipped
             response.batch_job_id = job_id
             response.mode = "rabbitmq"
+            return response
+
+        if not messages:
+            batch_job_tracker._update_job(job_id, status="COMPLETED")
+            response.batch_job_id = job_id
+            response.mode = "rabbitmq"
+            response.queued = 0
+            response.processed = 0
+            response.skipped = skipped
+            response.message = (
+                f"RabbitMQ queue reset (purged={purged}); no transactions with attachments to queue. "
+                f"job_id={job_id}, fetched={response.total_fetched}, skipped={skipped}"
+            )
             return response
 
         response.batch_job_id = job_id
@@ -228,8 +263,8 @@ class BatchVerificationService:
         response.processed = published
         response.skipped = skipped
         response.message = (
-            f"Batch queued on RabbitMQ. job_id={job_id}, fetched={response.total_fetched}, "
-            f"queued={published}, skipped={skipped}"
+            f"Batch queued on RabbitMQ (reset purged={purged}). job_id={job_id}, "
+            f"fetched={response.total_fetched}, queued={published}, skipped={skipped}"
             f"{' (includes already isOCRVerified=true)' if self.settings.batch_only_unverified else ''}. "
             f"Poll GET /api/transaction-verification/batch/jobs/{job_id}"
         )

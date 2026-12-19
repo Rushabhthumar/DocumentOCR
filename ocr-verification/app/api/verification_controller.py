@@ -60,6 +60,16 @@ def get_batch_pause_status():
     }
 
 
+@router.get("/rabbitmq/status")
+def get_rabbitmq_status():
+    from app.services.rabbitmq.connection import check_rabbitmq_health
+    from app.services.rabbitmq.consumer import rabbitmq_worker_manager
+
+    health = check_rabbitmq_health()
+    health["workers"] = rabbitmq_worker_manager.status()
+    return health
+
+
 @router.post("/{transaction_id}/verify")
 def verify_transaction(transaction_id: str, body: VerifyRequest | None = None):
     """

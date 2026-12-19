@@ -105,8 +105,41 @@ class BatchJobTracker:
                 con.close()
         return job_id
 
+    def is_superseded(self, job_id: str) -> bool:
+        if not job_id:
+            return False
+        with self._lock:
+            con = self._connect()
+            try:
+                row = con.execute(
+                    "SELECT status FROM batch_jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                return bool(row and row["status"] == "SUPERSEDED")
+            finally:
+                con.close()
+
     def mark_running(self, job_id: str) -> None:
         self._update_job(job_id, status="RUNNING")
+
+    def supersede_active_jobs(self, *, reason: str = "Superseded by new batch request") -> int:
+        """Mark any prior QUEUED/RUNNING jobs as SUPERSEDED when the queue is reset."""
+        now = _utc_now()
+        with self._lock:
+            con = self._connect()
+            try:
+                cur = con.execute(
+                    """
+                    UPDATE batch_jobs
+                    SET status = 'SUPERSEDED', message = ?, updated_at = ?
+                    WHERE status IN ('QUEUED', 'RUNNING')
+                    """,
+                    (reason, now),
+                )
+                con.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                con.close()
 
     def record_item(
         self,

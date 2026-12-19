@@ -150,3 +150,54 @@ def get_failed_queue_message_count(settings: Optional[Settings] = None) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not read failed queue depth: %s", exc)
         return 0
+
+
+def check_rabbitmq_health(settings: Optional[Settings] = None) -> dict:
+    """Test broker connectivity and topology without side effects on existing messages."""
+    cfg = settings or get_settings()
+    info = {
+        "enabled": bool(cfg.batch_use_rabbitmq),
+        "connected": False,
+        "host": cfg.rabbitmq_host,
+        "port": cfg.rabbitmq_port,
+        "virtualHost": cfg.rabbitmq_virtual_host,
+        "queueVerify": cfg.rabbitmq_queue_verify,
+        "queueFailed": cfg.rabbitmq_queue_failed,
+        "deadExchange": cfg.rabbitmq_dead_exchange,
+        "configuredWorkers": cfg.rabbitmq_worker_count if cfg.batch_use_rabbitmq else 0,
+        "readyMessages": 0,
+        "failedMessages": 0,
+        "error": None,
+    }
+    if not cfg.batch_use_rabbitmq:
+        info["error"] = "BATCH_USE_RABBITMQ is false in environment/.env"
+        return info
+    try:
+        connection = connect(cfg)
+        try:
+            channel = connection.channel()
+            declare_topology(channel, cfg)
+            verify_res = channel.queue_declare(
+                queue=cfg.rabbitmq_queue_verify,
+                durable=True,
+                exclusive=False,
+                auto_delete=False,
+                arguments={
+                    "x-dead-letter-exchange": cfg.rabbitmq_dead_exchange,
+                    "x-dead-letter-routing-key": cfg.rabbitmq_queue_failed,
+                },
+            )
+            failed_res = channel.queue_declare(
+                queue=cfg.rabbitmq_queue_failed,
+                durable=True,
+                exclusive=False,
+                auto_delete=False,
+            )
+            info["connected"] = True
+            info["readyMessages"] = int(verify_res.method.message_count or 0)
+            info["failedMessages"] = int(failed_res.method.message_count or 0)
+        finally:
+            connection.close()
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = str(exc)
+    return info

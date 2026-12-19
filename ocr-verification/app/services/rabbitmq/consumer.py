@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import threading
 import time
 from typing import Any, Optional
+
+from pika.exceptions import AMQPConnectionError, AMQPError, ChannelWrongStateError, StreamLostError
 
 from app.auth_context import clear_request_auth, set_request_auth
 from app.config import Settings, get_settings
@@ -13,8 +16,6 @@ from app.services.auth_token_store import auth_token_store
 from app.services.batch_job_tracker import batch_job_tracker
 from app.services.batch_pause_controller import batch_pause_controller
 from app.services.network_errors import AuthExpiredError, TransientNetworkError
-from pika.exceptions import AMQPConnectionError, AMQPError, ChannelWrongStateError, StreamLostError
-
 from app.services.rabbitmq.connection import connect, declare_topology
 from app.services.token_renew_service import token_renew_service
 from app.services.transaction_verification_service import TransactionVerificationService
@@ -31,6 +32,7 @@ def _is_amqp_connection_error(exc: BaseException) -> bool:
         and ("connection" in str(exc).lower() or "stream" in str(exc).lower())
     )
 
+
 # PaddleOCR / native libs are not multi-thread safe — serialize verify() in-process.
 _verify_lock = threading.Lock()
 
@@ -42,7 +44,8 @@ class BatchVerifyConsumer:
       - Declare main queue with DLX args
       - Declare dead exchange + failed queue + bind
       - BasicConsume(autoAck=false)
-      - success  -> BasicAck
+      - Offloads OCR work to a worker thread so pika keeps processing AMQP heartbeats
+      - success  -> BasicAck (scheduled on pika I/O thread)
       - hard fail -> BasicNack(requeue=false)  # routes to failed queue via DLX
       - transient DNS/401 -> BasicNack(requeue=true)  # retry (OCR-specific)
     """
@@ -58,12 +61,16 @@ class BatchVerifyConsumer:
         self.settings = settings or get_settings()
         self.stop_event = stop_event or threading.Event()
         self.verification_service = TransactionVerificationService(self.settings)
+        self.connected = False
+        self.last_error: Optional[str] = None
 
     def run_forever(self) -> None:
         while not self.stop_event.is_set():
             try:
                 self._consume_until_error()
             except Exception as exc:  # noqa: BLE001
+                self.connected = False
+                self.last_error = str(exc)
                 if self.stop_event.is_set():
                     break
                 logger.exception(
@@ -78,6 +85,8 @@ class BatchVerifyConsumer:
         channel = connection.channel()
         queue = declare_topology(channel, self.settings)
         channel.basic_qos(prefetch_count=max(1, int(self.settings.rabbitmq_prefetch)))
+        self.connected = True
+        self.last_error = None
 
         logger.info(
             "Worker %s consuming queue=%s (failed=%s dlx=%s)",
@@ -87,22 +96,31 @@ class BatchVerifyConsumer:
             self.settings.rabbitmq_dead_exchange,
         )
 
-        def on_message(ch, method, _properties, body: bytes) -> None:
-            # Same shape as .NET: Received handler with try/ack or nack
-            if self.stop_event.is_set():
-                ch.basic_nack(delivery_tag=method.delivery_tag, multiple=False, requeue=True)
-                ch.stop_consuming()
+        def _finish_delivery(ch, delivery_tag: int, action: str, requeue: bool = False) -> None:
+            if not ch.is_open:
+                logger.warning(
+                    "Worker %s channel closed before %s tag=%s",
+                    self.worker_id,
+                    action,
+                    delivery_tag,
+                )
                 return
+            if action == "ack":
+                ch.basic_ack(delivery_tag=delivery_tag, multiple=False)
+            else:
+                ch.basic_nack(delivery_tag=delivery_tag, multiple=False, requeue=requeue)
 
+        def _handle_job(ch, delivery_tag: int, body: bytes) -> None:
             batch_pause_controller.wait_if_paused()
             payload: dict[str, Any] = {}
             try:
                 payload = json.loads(body.decode("utf-8"))
                 self._process(payload)
-                # Success path (.NET BasicAck) — message fully handled
-                ch.basic_ack(delivery_tag=method.delivery_tag, multiple=False)
+                if connection.is_open:
+                    connection.add_callback_threadsafe(
+                        functools.partial(_finish_delivery, ch, delivery_tag, "ack", False)
+                    )
             except (TransientNetworkError, AuthExpiredError) as exc:
-                # Retryable — not sent to DLX (requeue=true)
                 logger.warning(
                     "Worker %s transient/auth for %s: %s — requeue",
                     self.worker_id,
@@ -115,17 +133,11 @@ class BatchVerifyConsumer:
                     except Exception:  # noqa: BLE001
                         logger.exception("Token renew failed after worker 401")
                 time.sleep(2)
-                try:
-                    ch.basic_nack(
-                        delivery_tag=method.delivery_tag,
-                        multiple=False,
-                        requeue=True,
+                if connection.is_open:
+                    connection.add_callback_threadsafe(
+                        functools.partial(_finish_delivery, ch, delivery_tag, "nack", True)
                     )
-                except Exception:  # noqa: BLE001
-                    logger.warning("Worker %s could not nack after transient error", self.worker_id)
-                    raise
             except Exception as exc:  # noqa: BLE001
-                # RabbitMQ dropped during long OCR — reconnect + requeue, do NOT mark EXTRACTION_FAILED
                 if _is_amqp_connection_error(exc):
                     logger.warning(
                         "Worker %s AMQP lost during %s: %s — reconnect/requeue",
@@ -133,17 +145,12 @@ class BatchVerifyConsumer:
                         payload.get("transaction_id"),
                         exc,
                     )
-                    try:
-                        ch.basic_nack(
-                            delivery_tag=method.delivery_tag,
-                            multiple=False,
-                            requeue=True,
+                    if connection.is_open:
+                        connection.add_callback_threadsafe(
+                            functools.partial(_finish_delivery, ch, delivery_tag, "nack", True)
                         )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    raise
+                    return
 
-                # Hard fail (.NET BasicNack requeue=false) -> DLX failed queue
                 logger.exception(
                     "Worker %s failed txn %s — nack to dead-letter/failed queue",
                     self.worker_id,
@@ -160,21 +167,33 @@ class BatchVerifyConsumer:
                         message="Worker processing error — sent to failed queue",
                         errors=[str(exc)],
                     )
-                try:
-                    ch.basic_nack(
-                        delivery_tag=method.delivery_tag,
-                        multiple=False,
-                        requeue=False,
+                if connection.is_open:
+                    connection.add_callback_threadsafe(
+                        functools.partial(_finish_delivery, ch, delivery_tag, "nack", False)
                     )
-                except Exception:  # noqa: BLE001
-                    logger.warning("Worker %s could not nack to DLX (channel already closed)", self.worker_id)
-                    raise
+
+        def on_message(ch, method, _properties, body: bytes) -> None:
+            if self.stop_event.is_set():
+                if ch.is_open:
+                    ch.basic_nack(delivery_tag=method.delivery_tag, multiple=False, requeue=True)
+                    ch.stop_consuming()
+                return
+
+            # Run OCR in a background thread so this pika thread keeps pumping heartbeats
+            worker_thread = threading.Thread(
+                target=_handle_job,
+                args=(ch, method.delivery_tag, body),
+                name=f"ocr-rmq-job-{self.worker_id}",
+                daemon=True,
+            )
+            worker_thread.start()
 
         channel.basic_consume(queue=queue, on_message_callback=on_message, auto_ack=False)
         try:
             while not self.stop_event.is_set():
                 connection.process_data_events(time_limit=1)
         finally:
+            self.connected = False
             try:
                 connection.close()
             except Exception:  # noqa: BLE001
@@ -190,6 +209,15 @@ class BatchVerifyConsumer:
 
         if not txn_id:
             raise ValueError("Queue message missing transaction_id")
+
+        if job_id and batch_job_tracker.is_superseded(job_id):
+            logger.info(
+                "Worker %s skipping %s (job_id=%s superseded by newer batch reset)",
+                self.worker_id,
+                txn_id,
+                job_id,
+            )
+            return
 
         snap = auth_token_store.snapshot()
         set_request_auth(snap.get("authorization"), snap.get("app_id"), snap.get("api_key"))
@@ -233,13 +261,16 @@ class RabbitMQWorkerManager:
         self.settings = settings or get_settings()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._consumers: list[BatchVerifyConsumer] = []
 
     def start(self) -> None:
+        self.settings = get_settings()
         if not self.settings.batch_use_rabbitmq:
             logger.info("RabbitMQ workers not started (BATCH_USE_RABBITMQ=false)")
             return
         count = max(1, int(self.settings.rabbitmq_worker_count))
         self._stop.clear()
+        self._consumers.clear()
         for i in range(count):
             consumer = BatchVerifyConsumer(
                 worker_id=i + 1,
@@ -252,14 +283,28 @@ class RabbitMQWorkerManager:
                 daemon=True,
             )
             thread.start()
+            self._consumers.append(consumer)
             self._threads.append(thread)
         logger.info("Started %s RabbitMQ verification workers", count)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "started": len(self._threads) > 0,
+            "aliveThreads": sum(1 for t in self._threads if t.is_alive()),
+            "connectedWorkers": sum(1 for c in self._consumers if c.connected),
+            "workerErrors": [
+                {"workerId": c.worker_id, "error": c.last_error}
+                for c in self._consumers
+                if c.last_error
+            ],
+        }
 
     def stop(self) -> None:
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=5)
         self._threads.clear()
+        self._consumers.clear()
         logger.info("RabbitMQ workers stopped")
 
 
