@@ -53,7 +53,6 @@ class BatchJobPublisher:
                 logger.info("Reset queue=%s (purged %s existing messages)", queue, purged)
             if not messages:
                 return 0, purged
-            channel.confirm_delivery()
             published = 0
             for message in messages:
                 body = json.dumps(message, default=str).encode("utf-8")

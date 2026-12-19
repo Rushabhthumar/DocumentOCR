@@ -67,8 +67,8 @@ class Settings(BaseSettings):
     # When true, batch GetAll results are filtered to isOCRVerified != true only
     batch_only_unverified: bool = True
 
-    # --- RabbitMQ batch (off by default — sync path unchanged) ---
-    batch_use_rabbitmq: bool = False
+    # --- RabbitMQ batch (enabled by default; set BATCH_USE_RABBITMQ=false for sync loop) ---
+    batch_use_rabbitmq: bool = True
     rabbitmq_host: str = "10.10.0.88"
     rabbitmq_port: int = 5672
     rabbitmq_username: str = "gurukulUser"

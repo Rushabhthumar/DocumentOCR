@@ -112,13 +112,16 @@ def test_auth_token_store_persists_across_instances(tmp_path):
 
 
 def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
+    import threading
     from app.config import Settings
     from app.services.rabbitmq.publisher import BatchJobPublisher
 
     publish_calls = []
+    done = threading.Event()
 
     def fake_publish(self, messages, *, purge_existing=False):
         publish_calls.append((list(messages), purge_existing))
+        done.set()
         return len(messages), 5
 
     monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
@@ -148,18 +151,25 @@ def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
     assert result.queued == 0
     assert result.skipped == 1
     assert result.batch_job_id is not None
+    assert done.wait(timeout=3.0)
     assert publish_calls == [([], True)]
-    assert "purged=5" in result.message
 
 
 def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypatch):
+    import threading
     from app.config import Settings
     from app.services.rabbitmq.publisher import BatchJobPublisher
 
     publish_calls = []
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
 
     def fake_publish(self, messages, *, purge_existing=False):
+        started.set()
+        release.wait(timeout=3.0)
         publish_calls.append((list(messages), purge_existing))
+        done.set()
         return len(messages), 12
 
     monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
@@ -178,6 +188,7 @@ def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypat
         {"_id": "t2", "attachments": [{"fileId": 102, "name": "b.pdf"}]},
     ]
     service = BatchVerificationService(settings=settings, transaction_service=txn_service)
+    # Must return immediately right after GetAll without waiting for RabbitMQ publish
     result = service.run(
         BatchVerifyRequest(
             companyId="6361fd27d71ad63f622706f0",
@@ -188,8 +199,11 @@ def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypat
     )
     assert result.mode == "rabbitmq"
     assert result.queued == 2
+    assert result.total_fetched == 2
+    # Release background publisher and verify it ran with purge_existing=True
+    release.set()
+    assert done.wait(timeout=3.0)
     assert len(publish_calls) == 1
     msgs, purge_flag = publish_calls[0]
     assert purge_flag is True
     assert [m["transaction_id"] for m in msgs] == ["t1", "t2"]
-    assert "purged=12" in result.message
