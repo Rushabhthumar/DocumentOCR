@@ -16,7 +16,7 @@ from app.services.auth_token_store import auth_token_store
 from app.services.batch_job_tracker import batch_job_tracker
 from app.services.batch_pause_controller import batch_pause_controller
 from app.services.network_errors import AuthExpiredError, TransientNetworkError
-from app.services.rabbitmq.connection import connect, declare_topology
+from app.services.rabbitmq.connection import connect, declare_topology, format_amqp_error
 from app.services.token_renew_service import token_renew_service
 from app.services.transaction_verification_service import TransactionVerificationService
 
@@ -70,13 +70,13 @@ class BatchVerifyConsumer:
                 self._consume_until_error()
             except Exception as exc:  # noqa: BLE001
                 self.connected = False
-                self.last_error = str(exc)
+                self.last_error = format_amqp_error(exc)
                 if self.stop_event.is_set():
                     break
                 logger.exception(
                     "Worker %s RabbitMQ loop error: %s — reconnect in 5s",
                     self.worker_id,
-                    exc,
+                    self.last_error,
                 )
                 time.sleep(5)
 

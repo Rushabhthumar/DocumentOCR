@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 from typing import Optional
 
 import pika
@@ -152,12 +153,27 @@ def get_failed_queue_message_count(settings: Optional[Settings] = None) -> int:
         return 0
 
 
+def format_amqp_error(exc: BaseException) -> str:
+    """pika's AMQPConnectionError often has str(exc) == ''; include class + cause/args."""
+    parts = [type(exc).__name__]
+    text = str(exc).strip()
+    if text:
+        parts.append(text)
+    elif exc.args:
+        parts.append(repr(exc.args))
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None and cause is not exc:
+        parts.append(f"caused by {type(cause).__name__}: {cause}")
+    return ": ".join(parts[:2]) + (f" ({parts[2]})" if len(parts) > 2 else "")
+
+
 def check_rabbitmq_health(settings: Optional[Settings] = None) -> dict:
-    """Test broker connectivity and topology without side effects on existing messages."""
+    """Test TCP + AMQP connectivity and topology without side effects on existing messages."""
     cfg = settings or get_settings()
     info = {
         "enabled": bool(cfg.batch_use_rabbitmq),
         "connected": False,
+        "tcpReachable": False,
         "host": cfg.rabbitmq_host,
         "port": cfg.rabbitmq_port,
         "virtualHost": cfg.rabbitmq_virtual_host,
@@ -171,6 +187,12 @@ def check_rabbitmq_health(settings: Optional[Settings] = None) -> dict:
     }
     if not cfg.batch_use_rabbitmq:
         info["error"] = "BATCH_USE_RABBITMQ is false in environment/.env"
+        return info
+    try:
+        with socket.create_connection((cfg.rabbitmq_host, int(cfg.rabbitmq_port)), timeout=5):
+            info["tcpReachable"] = True
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = f"TCP {cfg.rabbitmq_host}:{cfg.rabbitmq_port} unreachable — {format_amqp_error(exc)}"
         return info
     try:
         connection = connect(cfg)
@@ -199,5 +221,5 @@ def check_rabbitmq_health(settings: Optional[Settings] = None) -> dict:
         finally:
             connection.close()
     except Exception as exc:  # noqa: BLE001
-        info["error"] = str(exc)
+        info["error"] = format_amqp_error(exc)
     return info
