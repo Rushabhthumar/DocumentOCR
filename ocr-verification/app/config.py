@@ -67,19 +67,9 @@ class Settings(BaseSettings):
     # When true, batch GetAll results are filtered to isOCRVerified != true only
     batch_only_unverified: bool = True
 
-    # --- RabbitMQ batch (enabled by default; set BATCH_USE_RABBITMQ=false for sync loop) ---
-    batch_use_rabbitmq: bool = True
-    rabbitmq_host: str = "10.10.0.88"
-    rabbitmq_port: int = 5672
-    rabbitmq_username: str = "gurukulUser"
-    rabbitmq_password: str = "gurukulUser"
-    rabbitmq_virtual_host: str = "vrHost"
-    # Same shape as .NET Queue:InsertTxQueue / FailedInsertTxQueue / DeadExchange
-    rabbitmq_queue_verify: str = "ocr.VerifyTxQueue"
-    rabbitmq_queue_failed: str = "ocr.FailedVerifyTxQueue"
-    rabbitmq_dead_exchange: str = "ocr.VerifyTxDeadExchange"
-    rabbitmq_worker_count: int = 4
-    rabbitmq_prefetch: int = 1
+    # --- Pure-Python background queue (enabled by default; set false for sync loop) ---
+    batch_use_background_queue: bool = True
+    background_queue_workers: int = 1
 
     # Connect / DNS retry before treating download as failed
     network_retry_max_attempts: int = 5

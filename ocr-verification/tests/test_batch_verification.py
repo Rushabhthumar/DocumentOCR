@@ -14,7 +14,7 @@ def test_batch_skips_no_attachments_and_completes_verified(tmp_path):
         mail_to="rutvik.d@gurukul.org",
         batch_test_transaction_id=None,
         batch_only_unverified=True,
-        batch_use_rabbitmq=False,
+        batch_use_background_queue=False,
     )
     txn_service = MagicMock()
     verify_service = MagicMock()
@@ -111,20 +111,17 @@ def test_auth_token_store_persists_across_instances(tmp_path):
     assert snap["api_key"] == "key-1"
 
 
-def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
-    import threading
+def test_background_queue_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
     from app.config import Settings
-    from app.services.rabbitmq.publisher import BatchJobPublisher
+    from app.services.background_queue import background_queue_manager
 
-    publish_calls = []
-    done = threading.Event()
+    enqueue_calls = []
 
-    def fake_publish(self, messages, *, purge_existing=False):
-        publish_calls.append((list(messages), purge_existing))
-        done.set()
+    def fake_reset_and_enqueue(messages):
+        enqueue_calls.append(list(messages))
         return len(messages), 5
 
-    monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
+    monkeypatch.setattr(background_queue_manager, "reset_and_enqueue", fake_reset_and_enqueue)
 
     settings = Settings(
         history_db_path=str(tmp_path / "h.db"),
@@ -132,7 +129,7 @@ def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
         smtp_enabled=False,
         batch_test_transaction_id=None,
         batch_only_unverified=True,
-        batch_use_rabbitmq=True,
+        batch_use_background_queue=True,
     )
     txn_service = MagicMock()
     txn_service.list_transactions.return_value = [
@@ -147,32 +144,19 @@ def test_rabbitmq_batch_completes_when_zero_queueable(tmp_path, monkeypatch):
             force=True,
         )
     )
-    assert result.mode == "rabbitmq"
+    assert result.mode == "queue"
     assert result.queued == 0
     assert result.skipped == 1
     assert result.batch_job_id is not None
-    assert done.wait(timeout=3.0)
-    assert publish_calls == [([], True)]
+    assert enqueue_calls == [[]]
+    assert "purged=5" in result.message
 
 
-def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypatch):
+def test_background_queue_resets_and_processes_items_one_by_one(tmp_path, monkeypatch):
     import threading
     from app.config import Settings
-    from app.services.rabbitmq.publisher import BatchJobPublisher
-
-    publish_calls = []
-    started = threading.Event()
-    release = threading.Event()
-    done = threading.Event()
-
-    def fake_publish(self, messages, *, purge_existing=False):
-        started.set()
-        release.wait(timeout=3.0)
-        publish_calls.append((list(messages), purge_existing))
-        done.set()
-        return len(messages), 12
-
-    monkeypatch.setattr(BatchJobPublisher, "publish_jobs", fake_publish)
+    from app.services.background_queue import BackgroundQueueManager
+    from app.services.batch_job_tracker import batch_job_tracker
 
     settings = Settings(
         history_db_path=str(tmp_path / "h.db"),
@@ -180,30 +164,61 @@ def test_rabbitmq_batch_resets_queue_and_refills_from_getall(tmp_path, monkeypat
         smtp_enabled=False,
         batch_test_transaction_id=None,
         batch_only_unverified=True,
-        batch_use_rabbitmq=True,
+        batch_use_background_queue=True,
+        background_queue_workers=1,
     )
+    processed_ids = []
+    all_done = threading.Event()
+
+    def fake_verify(self, txn_id, *, force=False, transaction_payload=None):
+        processed_ids.append(txn_id)
+        if len(processed_ids) == 2:
+            all_done.set()
+        return VerificationResult(
+            transaction_id=txn_id,
+            decision=VerificationDecision.VERIFIED,
+            status_updated=True,
+            message="ok",
+        )
+
+    from app.services.transaction_verification_service import TransactionVerificationService
+    monkeypatch.setattr(TransactionVerificationService, "verify", fake_verify)
+
+    mgr = BackgroundQueueManager(settings)
+    monkeypatch.setattr("app.services.batch_verification_service.background_queue_manager", mgr)
+
+    # Pre-seed stale item to prove reset clears it
+    mgr._queue.append({"job_id": "old-job", "transaction_id": "stale-txn"})
+
     txn_service = MagicMock()
     txn_service.list_transactions.return_value = [
         {"_id": "t1", "attachments": [{"fileId": 101, "name": "a.pdf"}]},
         {"_id": "t2", "attachments": [{"fileId": 102, "name": "b.pdf"}]},
     ]
     service = BatchVerificationService(settings=settings, transaction_service=txn_service)
-    # Must return immediately right after GetAll without waiting for RabbitMQ publish
-    result = service.run(
-        BatchVerifyRequest(
-            companyId="6361fd27d71ad63f622706f0",
-            modifiedDate="2026-03-31T18:30:00.000Z",
-            periodId=79,
-            force=True,
+    try:
+        result = service.run(
+            BatchVerifyRequest(
+                companyId="6361fd27d71ad63f622706f0",
+                modifiedDate="2026-03-31T18:30:00.000Z",
+                periodId=79,
+                force=True,
+            )
         )
-    )
-    assert result.mode == "rabbitmq"
-    assert result.queued == 2
-    assert result.total_fetched == 2
-    # Release background publisher and verify it ran with purge_existing=True
-    release.set()
-    assert done.wait(timeout=3.0)
-    assert len(publish_calls) == 1
-    msgs, purge_flag = publish_calls[0]
-    assert purge_flag is True
-    assert [m["transaction_id"] for m in msgs] == ["t1", "t2"]
+        assert result.mode == "queue"
+        assert result.queued == 2
+        assert "purged=1" in result.message
+        assert all_done.wait(timeout=5.0)
+        assert processed_ids == ["t1", "t2"]
+        # Wait briefly for batch_job_tracker to record final item
+        import time
+        for _ in range(20):
+            job = batch_job_tracker.get_job(result.batch_job_id)
+            if job and job["status"] == "COMPLETED":
+                break
+            time.sleep(0.05)
+        job = batch_job_tracker.get_job(result.batch_job_id)
+        assert job["status"] == "COMPLETED"
+        assert job["completed"] == 2
+    finally:
+        mgr.stop()

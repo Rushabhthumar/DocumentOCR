@@ -112,8 +112,8 @@ class BatchVerifyResponse(BaseModel):
     email_error: Optional[str] = None
     results: list[BatchTransactionOutcome] = Field(default_factory=list)
     message: str = ""
-    # Present when BATCH_USE_RABBITMQ=true (async enqueue)
-    mode: str = "sync"  # sync | rabbitmq
+    # Present when BATCH_USE_BACKGROUND_QUEUE=true (async enqueue)
+    mode: str = "sync"  # sync | queue
     batch_job_id: Optional[str] = None
     queued: int = 0
 

@@ -22,8 +22,9 @@ def verify_transactions_batch(body: BatchVerifyRequest):
     Fetch transactions by companyId + periodId (modifiedDate ignored for GetAll), then verify each
     transaction that has attachments.
 
-    When BATCH_USE_RABBITMQ=false (default): sync in-process loop (unchanged).
-    When BATCH_USE_RABBITMQ=true: enqueue jobs and return batch_job_id for polling.
+    When BATCH_USE_BACKGROUND_QUEUE=true (default): reset background queue, enqueue jobs,
+    and return batch_job_id immediately for polling.
+    When BATCH_USE_BACKGROUND_QUEUE=false: sync in-process loop.
     """
     service = BatchVerificationService()
     result = service.run(body)
@@ -60,14 +61,11 @@ def get_batch_pause_status():
     }
 
 
-@router.get("/rabbitmq/status")
-def get_rabbitmq_status():
-    from app.services.rabbitmq.connection import check_rabbitmq_health
-    from app.services.rabbitmq.consumer import rabbitmq_worker_manager
+@router.get("/queue/status")
+def get_queue_status():
+    from app.services.background_queue import background_queue_manager
 
-    health = check_rabbitmq_health()
-    health["workers"] = rabbitmq_worker_manager.status()
-    return health
+    return background_queue_manager.status()
 
 
 @router.post("/{transaction_id}/verify")

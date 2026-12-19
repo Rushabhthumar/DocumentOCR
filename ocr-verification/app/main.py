@@ -13,8 +13,8 @@ from app.api.verification_controller import router as verification_router
 from app.auth_context import clear_request_auth, set_request_auth
 from app.config import get_settings
 from app.services.auth_token_store import auth_token_store
+from app.services.background_queue import background_queue_manager
 from app.services.history_service import HistoryService
-from app.services.rabbitmq.consumer import rabbitmq_worker_manager
 from app.services.token_renew_scheduler import token_renew_scheduler
 
 
@@ -34,7 +34,7 @@ class ForwardAuthMiddleware(BaseHTTPMiddleware):
             or request.headers.get("Apikey")
         )
         set_request_auth(authorization, app_id, api_key)
-        # Keep process-wide store fresh for RabbitMQ workers
+        # Keep process-wide store fresh for background queue workers
         if authorization or app_id or api_key:
             auth_token_store.update(
                 authorization=authorization,
@@ -65,20 +65,20 @@ async def lifespan(_: FastAPI):
     if settings.file_api_key:
         auth_token_store.update(api_key=settings.file_api_key)
     logger.info(
-        "Started %s v%s (auth %s) rabbitmq=%s workers=%s",
+        "Started %s v%s (auth %s) background_queue=%s workers=%s",
         settings.app_name,
         __version__,
         "enabled" if settings.api_auth_token else "disabled/dev",
-        settings.batch_use_rabbitmq,
-        settings.rabbitmq_worker_count if settings.batch_use_rabbitmq else 0,
+        settings.batch_use_background_queue,
+        settings.background_queue_workers if settings.batch_use_background_queue else 0,
     )
-    rabbitmq_worker_manager.start()
+    background_queue_manager.start()
     token_renew_scheduler.start()
     try:
         yield
     finally:
         token_renew_scheduler.stop()
-        rabbitmq_worker_manager.stop()
+        background_queue_manager.stop()
 
 
 def create_app() -> FastAPI:
@@ -106,8 +106,8 @@ def create_app() -> FastAPI:
             "version": __version__,
             "extractorBuild": EXTRACTOR_BUILD,
             "authConfigured": bool(settings.api_auth_token),
-            "batchUseRabbitMq": settings.batch_use_rabbitmq,
-            "rabbitMqWorkers": settings.rabbitmq_worker_count if settings.batch_use_rabbitmq else 0,
+            "batchUseBackgroundQueue": settings.batch_use_background_queue,
+            "queueWorkers": settings.background_queue_workers if settings.batch_use_background_queue else 0,
             "tokenRenewConfigured": bool(settings.token_renew_api_url),
         }
 

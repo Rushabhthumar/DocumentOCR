@@ -6,8 +6,8 @@ import time
 from typing import Optional
 
 from app.config import Settings, get_settings
+from app.services.background_queue import background_queue_manager
 from app.services.batch_job_tracker import batch_job_tracker
-from app.services.rabbitmq.connection import get_queue_message_count
 from app.services.token_renew_service import token_renew_service
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 class TokenRenewScheduler:
     """
     Every TOKEN_RENEW_INTERVAL_SECONDS (default 50 min), renew token
-    ONLY when RabbitMQ queue or active batch job items are non-zero.
+    ONLY when background queue or active batch job items are non-zero.
     """
 
     def __init__(self, settings: Optional[Settings] = None):
@@ -25,7 +25,7 @@ class TokenRenewScheduler:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        if not self.settings.batch_use_rabbitmq:
+        if not self.settings.batch_use_background_queue:
             return
         if self._thread and self._thread.is_alive():
             return
@@ -49,7 +49,7 @@ class TokenRenewScheduler:
 
     def _has_running_work(self) -> bool:
         pending_jobs = batch_job_tracker.active_item_count()
-        queue_depth = get_queue_message_count(self.settings)
+        queue_depth = background_queue_manager.pending_count()
         has_work = pending_jobs > 0 or queue_depth > 0
         logger.info(
             "Token renew gate: pending_job_items=%s queue_depth=%s => %s",
